@@ -14,39 +14,29 @@ export default class TelegramAuthentication {
     this.conf = conf
   }
 
-  private settings(): { clientId: string; clientSecret: string; callbackURL: string; apiBase: string } {
+  private settings(): { clientId: string; clientSecret: string; apiBase: string } {
     const clientId = String(this.conf.clientId || '').trim()
-    const clientSecret = String(this.conf.clientSecret || '')
-    const callbackURL = String(this.conf.callbackURL || '').trim()
+    const clientSecret = String(this.conf.clientSecret || '').trim()
     if (!clientId || !clientSecret) {
       WIKI.logger.warn(`Telegram strategy ${this.strategyId} is not configured: Client ID and Client Secret are required.`)
       throw new Error('ERR_STRATEGY_MISCONFIGURED')
     }
-    if (!callbackURL) {
-      WIKI.logger.warn(`Telegram strategy ${this.strategyId} is not configured: a Callback URL is required.`)
-      throw new Error('ERR_STRATEGY_MISCONFIGURED')
-    }
-    return { clientId, clientSecret, callbackURL, apiBase: this.apiBase }
+    return { clientId, clientSecret, apiBase: this.apiBase }
   }
 
   private get apiBase(): string {
     const custom = String(this.conf.customApiUrl || '').trim()
     if (!custom) {
-      WIKI.logger.info('[Telegram] No custom API URL provided. Using default Telegram servers.')
       return 'https://oauth.telegram.org'
     }
-    let parsed: URL
     try {
-      parsed = new URL(custom)
+      const parsed = new URL(custom)
+      const prefix = parsed.pathname.replace(/\/$/, '')
+      return `${parsed.protocol}//${parsed.hostname}${parsed.port ? `:${parsed.port}` : ''}${prefix}`
     } catch (err: any) {
-      WIKI.logger.error(`[Telegram] Invalid customApiUrl provided: "${custom}". Falling back to default.`)
-      WIKI.logger.error(`[Telegram] Error:`, err.message)
+      WIKI.logger.error(`[Telegram] Invalid customApiUrl provided: "${custom}". Falling back to default.`, err.message)
       return 'https://oauth.telegram.org'
     }
-    const prefix = parsed.pathname.replace(/\/$/, '')
-    WIKI.logger.info(`[Telegram] Custom API URL is ACTIVE: ${custom}`)
-    WIKI.logger.info(`[Telegram] Proxy Host: ${parsed.hostname}, Prefix: ${prefix}`)
-    return `https://${parsed.hostname}${prefix}`
   }
 
   private async reach(url: string, init: RequestInit = {}): Promise<Response> {
@@ -61,26 +51,34 @@ export default class TelegramAuthentication {
   async authorizationUrl({ redirectUri, state, codeChallenge }: any): Promise<string> {
     const { clientId, apiBase } = this.settings()
 
-    const authParams: Record<string, string> = {
+    if (!redirectUri) {
+      WIKI.logger.warn(`Telegram strategy ${this.strategyId}: redirectUri was not provided by Wiki.js.`)
+      throw new Error('ERR_STRATEGY_MISCONFIGURED')
+    }
+
+    const params = new URLSearchParams({
       client_id: clientId,
-      redirect_uri: String(redirectUri || ''),
+      redirect_uri: String(redirectUri),
       response_type: 'code',
       scope: 'openid profile',
       state: String(state || '')
-    }
+    })
 
     if (codeChallenge) {
-      authParams.code_challenge = String(codeChallenge)
-      authParams.code_challenge_method = 'S256'
+      params.set('code_challenge', String(codeChallenge))
+      params.set('code_challenge_method', 'S256')
     }
 
-    const redirectURL = `${apiBase}/auth?` + new URLSearchParams(authParams).toString()
+    // Telegram OIDC ожидает %20 вместо + в scope
+    const queryString = params.toString().replace(/\+/g, '%20')
+    const redirectURL = `${apiBase}/auth?${queryString}`
+
     WIKI.logger.info(`[Telegram] Redirecting to: ${redirectURL}`)
     return redirectURL
   }
 
   async profile({ code, redirectUri, codeVerifier }: any): Promise<any> {
-    const { clientId, clientSecret, callbackURL, apiBase } = this.settings()
+    const { clientId, clientSecret, apiBase } = this.settings()
 
     if (!code) {
       throw new Error('ERR_NO_AUTHORIZATION_CODE')
@@ -91,13 +89,12 @@ export default class TelegramAuthentication {
     const postData = new URLSearchParams({
       grant_type: 'authorization_code',
       code: String(code),
-      redirect_uri: String(redirectUri || callbackURL),
+      redirect_uri: String(redirectUri || ''),
+      client_id: clientId,
       ...(codeVerifier ? { code_verifier: String(codeVerifier) } : {})
     }).toString()
 
     const basicAuth = Buffer.from(`${clientId}:${clientSecret}`).toString('base64')
-
-    WIKI.logger.info(`[Telegram] HTTP POST to: ${tokenURL}`)
 
     const tokenResp = await this.reach(tokenURL, {
       method: 'POST',
@@ -111,36 +108,14 @@ export default class TelegramAuthentication {
       body: postData
     })
 
-    let body = ''
-    try {
-      body = await tokenResp.text()
-    } catch {
-      throw new Error('ERR_TOKEN_EXCHANGE_FAILED')
-    }
+    const body = await tokenResp.text()
 
     if (!tokenResp.ok) {
-      WIKI.logger.error(`[Telegram] HTTP Error: ${tokenResp.status}`)
-      try {
-        const errorData = JSON.parse(body)
-        throw new Error(
-          `Telegram API error (${tokenResp.status}): ${
-            errorData.error_description || errorData.error || 'Unknown error'
-          }`
-        )
-      } catch (e: any) {
-        if (e.message?.startsWith('Telegram API error')) throw e
-        throw new Error(`HTTP ${tokenResp.status}: ${body}`)
-      }
+      WIKI.logger.error(`[Telegram] HTTP Error ${tokenResp.status}: ${body}`)
+      throw new Error(`Telegram API error (${tokenResp.status})`)
     }
 
-    let tokenData: Record<string, any>
-    try {
-      tokenData = JSON.parse(body)
-    } catch {
-      WIKI.logger.error(`[Telegram] Failed to parse response: ${body}`)
-      throw new Error('ERR_TOKEN_EXCHANGE_FAILED')
-    }
-
+    const tokenData = JSON.parse(body)
     if (!tokenData.id_token) {
       throw new Error('No ID token received')
     }
@@ -150,44 +125,30 @@ export default class TelegramAuthentication {
       throw new Error('Failed to decode ID token')
     }
 
-    // --- Защита от undefined на всех уровнях ---
     const rawId = payload.sub || payload.id
-    const rawUsername = payload.preferred_username
-    const rawName = payload.name
-    const rawPicture = payload.picture
-
     if (!rawId) {
       throw new Error('Telegram account ID is missing from the ID token')
     }
-    if (!rawUsername || !String(rawUsername).trim()) {
-      throw new Error('Telegram account must have a username')
-    }
 
     const telegramId = String(rawId)
-    const username = String(rawUsername).trim()
-    const name = rawName && String(rawName).trim() ? String(rawName).trim() : username
-    const picture = rawPicture && String(rawPicture).trim() ? String(rawPicture).trim() : ''
+    const username = payload.preferred_username ? String(payload.preferred_username).trim() : ''
+    const name = payload.name && String(payload.name).trim() ? String(payload.name).trim() : (username || `User ${telegramId}`)
+    const picture = payload.picture ? String(payload.picture).trim() : ''
 
-    // toLowerCase получает гарантированно строку
-    const cleanIdentifier = username.toLowerCase().replace(/[^a-z0-9_]/g, '_')
+    const cleanIdentifier = username
+      ? username.toLowerCase().replace(/[^a-z0-9_]/g, '_')
+      : `tg_${telegramId}`
     const generatedEmail = `${cleanIdentifier}@telegram.org`
 
-    // Проверка, что email — не undefined и не пустая строка
-    if (!generatedEmail || typeof generatedEmail !== 'string') {
-      throw new Error('Failed to generate a valid email address')
-    }
-
-    // Используйте это:
     const profile = {
-      id: String(telegramId),
+      id: telegramId,
       email: generatedEmail,
-      displayName: name || username || 'Telegram User', // ✅ строка
-      picture: picture || '',
+      displayName: name,
+      picture,
       provider: 'telegram'
     }
-    
-    WIKI.logger.info(`[Telegram] Profile: ${profile.username} <${generatedEmail}>`)
 
+    WIKI.logger.info(`[Telegram] Profile: ${profile.displayName} <${generatedEmail}>`)
     return profile
   }
 }
@@ -196,12 +157,8 @@ function decodeJWT(token: string): Record<string, any> | null {
   try {
     const parts = token.split('.')
     if (parts.length !== 3) return null
-
-    const payload = parts[1]
-    const base64 = payload.replace(/-/g, '+').replace(/_/g, '/')
-    const jsonString = Buffer.from(base64, 'base64').toString('utf8')
-
-    return JSON.parse(jsonString)
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/')
+    return JSON.parse(Buffer.from(base64, 'base64').toString('utf8'))
   } catch (err: any) {
     WIKI.logger.error(`[Telegram] JWT decode error:`, err.message)
     return null
